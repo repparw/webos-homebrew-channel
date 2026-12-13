@@ -157,6 +157,7 @@ module.exports = kind({
   sshdEnabled: false,
   blockUpdates: false,
   autoUpdateEnabled: false,
+  _lastAutoUpdateEnabled: false,
   _autoUpdateLoaded: false,
   failsafe: false,
   rebootRequired: false,
@@ -261,22 +262,29 @@ module.exports = kind({
   onGetAutoUpdateConfig: function (sender, response) {
     this._autoUpdateLoaded = false;
     if (response && response.config && typeof response.config.enabled === 'boolean') {
+      this._lastAutoUpdateEnabled = response.config.enabled;
       this.set('autoUpdateEnabled', response.config.enabled);
     }
     this._autoUpdateLoaded = true;
   },
   onSetAutoUpdateConfig: function (sender, response) {
     if (response && response.errorText) {
+      this._autoUpdateLoaded = false;
+      this.set('autoUpdateEnabled', this._lastAutoUpdateEnabled);
+      this._autoUpdateLoaded = true;
       this.$.errorPopup.set('content', 'An error occurred during auto-update configuration change: ' + response.errorText);
       this.$.errorPopup.show();
+    } else if (response && response.config && typeof response.config.enabled === 'boolean') {
+      this._lastAutoUpdateEnabled = response.config.enabled;
     }
   },
   updateAutoUpdate: function () {
     if (!this._autoUpdateLoaded || !this.rootIsActive) {
       return;
     }
+    var enabled = Boolean(this.$.autoUpdate.get('checked'));
     this.$.setAutoUpdateConfig.send({
-      enabled: this.autoUpdateEnabled,
+      enabled: enabled,
       repositories: ConfigUtils.getRepositories(),
     });
   },
@@ -308,3 +316,4 @@ module.exports = kind({
     }
   },
 });
+

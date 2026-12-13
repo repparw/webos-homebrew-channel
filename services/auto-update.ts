@@ -11,6 +11,7 @@ export type AutoUpdateInterval = (typeof ALLOWED_INTERVALS)[number];
 
 export const BASE_BACKOFF_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const MAX_BACKOFF_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const CATALOG_FETCH_TIMEOUT_MS = 30 * 1000; // 30 seconds
 
 export interface AutoUpdateConfig {
   enabled: boolean;
@@ -109,7 +110,11 @@ export function createDefaultState(): AutoUpdateState {
   };
 }
 
-function isHttpUrl(value: string): boolean {
+function createEmptyDict<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+export function isHttpUrl(value: string): boolean {
   const parsed = url.parse(value);
   return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.host);
 }
@@ -119,7 +124,7 @@ function isAllowedInterval(value: string): value is AutoUpdateInterval {
 }
 
 function dedupeStrings(items: readonly string[]): string[] {
-  const seen: Record<string, boolean> = {};
+  const seen = createEmptyDict<boolean>();
   const result: string[] = [];
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
@@ -212,7 +217,7 @@ export function recordFailure(
   errorMessage: string,
   now: number,
 ): FailureEntry {
-  const prev = state.failures[appId];
+  const prev = Object.prototype.hasOwnProperty.call(state.failures, appId) ? state.failures[appId] : undefined;
   const count = prev && prev.remoteVersion === remoteVersion ? prev.count + 1 : 1;
   const entry: FailureEntry = {
     count,
@@ -239,6 +244,27 @@ export function clearFailure(state: AutoUpdateState, appId: string): void {
   state.failures = nextFailures;
 }
 
+export function pruneRepoCache(state: AutoUpdateState, configuredRepos: readonly string[]): void {
+  const allowed = createEmptyDict<boolean>();
+  for (let i = 0; i < configuredRepos.length; i += 1) {
+    const repo = configuredRepos[i];
+    if (repo) {
+      allowed[repo] = true;
+    }
+  }
+  const nextRepos: Record<string, RepoCacheEntry> = {};
+  const keys = Object.keys(state.repos);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i] as string;
+    const entry = state.repos[key];
+    if (allowed[key] && entry) {
+      nextRepos[key] = entry;
+    }
+  }
+  // eslint-disable-next-line no-param-reassign
+  state.repos = nextRepos;
+}
+
 export function resolvePackageUrl(relOrAbsUrl: string, baseUrl: string): string {
   return url.resolve(baseUrl, relOrAbsUrl);
 }
@@ -260,7 +286,7 @@ export function planUpdates(
   foregroundAppId: string | null,
   selfPackageId: string,
 ): UpdatePlan {
-  const installedById: Record<string, InstalledAppInfo> = {};
+  const installedById = createEmptyDict<InstalledAppInfo>();
   for (let i = 0; i < installedApps.length; i += 1) {
     const app = installedApps[i];
     if (app && app.id) {
@@ -268,7 +294,7 @@ export function planUpdates(
     }
   }
 
-  const pinnedSet: Record<string, boolean> = {};
+  const pinnedSet = createEmptyDict<boolean>();
   for (let i = 0; i < config.pinnedApps.length; i += 1) {
     const pinnedId = config.pinnedApps[i];
     if (pinnedId) {
@@ -277,7 +303,7 @@ export function planUpdates(
   }
 
   // Deduplicate catalog packages by ID, choosing the highest SemVer version across repos.
-  const bestById: Record<string, { pkg: CatalogPackage; version: string }> = {};
+  const bestById = createEmptyDict<{ pkg: CatalogPackage; version: string }>();
   for (let i = 0; i < catalogPackages.length; i += 1) {
     const pkg = catalogPackages[i];
     const remoteVer = pkg?.manifest?.version;
@@ -299,12 +325,13 @@ export function planUpdates(
     const id = candidateIds[i] as string;
     const local = installedById[id];
     const best = bestById[id];
+    const failureEntry = Object.prototype.hasOwnProperty.call(state.failures, id) ? state.failures[id] : undefined;
     if (local && best && typeof local.version === 'string' && isVersionNewer(local.version, best.version)) {
       if (pinnedSet[id]) {
         skippedPinned.push(id);
       } else if (foregroundAppId && foregroundAppId === id) {
         skippedForeground.push(id);
-      } else if (isInBackoff(state.failures[id], best.version, now)) {
+      } else if (isInBackoff(failureEntry, best.version, now)) {
         skippedBackoff.push(id);
       } else {
         toInstall.push({
@@ -444,7 +471,7 @@ export async function fetchCatalogWithCache(
     headers['If-Modified-Since'] = prevCache.lastModified;
   }
 
-  const res = await fetcher(repoUrl, { headers });
+  const res = await fetcher(repoUrl, { headers, timeout: CATALOG_FETCH_TIMEOUT_MS });
   if (res.status === 304 && prevCache) {
     return {
       ...prevCache,
@@ -489,10 +516,18 @@ export async function resolvePackageDownload(pkg: CatalogPackage, fetcher: Fetch
   const inlineManifest = pkg.manifest;
   const resolvedManifestUrl = pkg.manifestUrl ? resolvePackageUrl(pkg.manifestUrl, pkg.repository) : pkg.repository;
 
+  if (!isHttpUrl(resolvedManifestUrl)) {
+    throw new Error(`Invalid manifest URL for ${pkg.id}: ${resolvedManifestUrl}`);
+  }
+
   if (inlineManifest?.ipkUrl && inlineManifest.ipkHash?.sha256) {
+    const resolvedIpkUrl = resolvePackageUrl(inlineManifest.ipkUrl, resolvedManifestUrl);
+    if (!isHttpUrl(resolvedIpkUrl)) {
+      throw new Error(`Invalid IPK URL for ${pkg.id}: ${resolvedIpkUrl}`);
+    }
     return {
-      ipkUrl: resolvePackageUrl(inlineManifest.ipkUrl, resolvedManifestUrl),
-      ipkHash: inlineManifest.ipkHash.sha256,
+      ipkUrl: resolvedIpkUrl,
+      ipkHash: inlineManifest.ipkHash.sha256.trim().toLowerCase(),
     };
   }
 
@@ -500,7 +535,7 @@ export async function resolvePackageDownload(pkg: CatalogPackage, fetcher: Fetch
     throw new Error(`Package ${pkg.id} has neither inline ipkUrl/sha256 nor manifestUrl`);
   }
 
-  const res = await fetcher(resolvedManifestUrl);
+  const res = await fetcher(resolvedManifestUrl, { timeout: CATALOG_FETCH_TIMEOUT_MS });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} fetching manifest ${resolvedManifestUrl}`);
   }
@@ -510,8 +545,13 @@ export async function resolvePackageDownload(pkg: CatalogPackage, fetcher: Fetch
     throw new Error(`Manifest ${resolvedManifestUrl} is missing ipkUrl or ipkHash.sha256`);
   }
 
+  const resolvedIpkUrl = resolvePackageUrl(data.ipkUrl, resolvedManifestUrl);
+  if (!isHttpUrl(resolvedIpkUrl)) {
+    throw new Error(`Invalid IPK URL for ${pkg.id}: ${resolvedIpkUrl}`);
+  }
+
   return {
-    ipkUrl: resolvePackageUrl(data.ipkUrl, resolvedManifestUrl),
-    ipkHash: data.ipkHash.sha256,
+    ipkUrl: resolvedIpkUrl,
+    ipkHash: data.ipkHash.sha256.trim().toLowerCase(),
   };
 }

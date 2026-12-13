@@ -28,6 +28,7 @@ import {
   createDefaultState,
   fetchCatalogWithCache,
   planUpdates,
+  pruneRepoCache,
   readAutoUpdateConfig,
   readAutoUpdateState,
   recordFailure,
@@ -425,6 +426,22 @@ async function cancelAutoUpdateActivity(service: Service): Promise<void> {
   }
 }
 
+async function adoptActivity(service: Service, activityId: number): Promise<void> {
+  try {
+    await asyncCall(service, 'luna://com.palm.activitymanager/adopt', { activityId, wait: true });
+  } catch (err: unknown) {
+    console.warn('failed to adopt activity:', err);
+  }
+}
+
+async function completeActivity(service: Service, activityId: number, restart: boolean): Promise<void> {
+  try {
+    await asyncCall(service, 'luna://com.palm.activitymanager/complete', { activityId, restart });
+  } catch (err: unknown) {
+    console.warn('failed to complete activity:', err);
+  }
+}
+
 function simpleTryRespond(runner: (message: Message) => Promise<void>) {
   return (message: Message): void => {
     runner(message)
@@ -506,6 +523,7 @@ function runService(): void {
     ipkUrl: string;
     ipkHash: string;
     id?: string;
+    verifyPackageId?: boolean;
     onStatus?: (status: { statusText: string; progress?: number }) => void;
     showInstallToast?: boolean;
   }
@@ -520,7 +538,7 @@ function runService(): void {
     try {
       // Download
       opts.onStatus?.({ statusText: 'Downloading…' });
-      const res = await fetchWrapper(opts.ipkUrl);
+      const res = await fetchWrapper(opts.ipkUrl, { timeout: 120 * 1000 });
       if (!res.ok) {
         throw new Error(res.statusText);
       }
@@ -534,11 +552,12 @@ function runService(): void {
       const targetFile = fs.createWriteStream(targetPath);
       await asyncPipeline(res.body, progressReporter, targetFile);
 
-      // Checksum
+      // Checksum (case-insensitive hex comparison)
       opts.onStatus?.({ statusText: 'Verifying…' });
-      const checksum = await hashFile(targetPath, 'sha256');
-      if (checksum !== opts.ipkHash) {
-        throw new Error(`Invalid file checksum (${opts.ipkHash} expected, got ${checksum})`);
+      const checksum = (await hashFile(targetPath, 'sha256')).toLowerCase();
+      const expectedHash = opts.ipkHash.trim().toLowerCase();
+      if (checksum !== expectedHash) {
+        throw new Error(`Invalid file checksum (${expectedHash} expected, got ${checksum})`);
       }
 
       let pkginfo: Record<string, string | undefined> = { Package: opts.id };
@@ -547,9 +566,16 @@ function runService(): void {
         pkginfo = await packageInfo(targetPath);
       } catch (err: unknown) {
         assertNodeError(err);
+        if (opts.verifyPackageId) {
+          throw new Error(`Package info verification failed: ${err.message}`);
+        }
         if (opts.showInstallToast !== false) {
           await createToast(`Package info fetch failed: ${err.message}`, service);
         }
+      }
+
+      if (opts.verifyPackageId && opts.id && pkginfo['Package'] !== opts.id) {
+        throw new Error(`Package ID mismatch: expected ${opts.id}, got ${pkginfo['Package'] ?? 'unknown'}`);
       }
 
       // If we are running as root we likely want to retain root
@@ -936,6 +962,16 @@ function runService(): void {
         return { message: 'Not running as root.', returnValue: true };
       }
       if (await exists('/tmp/webosbrew_startup')) {
+        if (!calledByActivityManager) {
+          try {
+            const autoUpdateConfig = await readAutoUpdateConfig(autoUpdateConfigPath);
+            if (autoUpdateConfig.enabled) {
+              await registerAutoUpdateActivity(service, autoUpdateConfig.interval);
+            }
+          } catch (e) {
+            console.warn('failed to sync auto-update activity', e);
+          }
+        }
         return { message: 'Startup script already executed.', returnValue: true };
       }
       // Copy startup.sh if doesn't exist
@@ -1025,17 +1061,22 @@ function runService(): void {
   }
 
   async function isVideoOutputActive(): Promise<boolean> {
-    try {
-      const res = await asyncCall<Record<string, unknown>>(service, 'luna://com.webos.videooutput/getStatus', {});
-      const videoList = res['video'];
-      if (!Array.isArray(videoList)) {
+    const endpoints = ['luna://com.webos.service.videooutput/getStatus', 'luna://com.webos.service.avoutput/video/getStatus'];
+    for (let i = 0; i < endpoints.length; i += 1) {
+      const uri = endpoints[i] as string;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const res = await asyncCall<Record<string, unknown>>(service, uri, {});
+        const videoList = res['video'];
+        if (Array.isArray(videoList)) {
+          return videoList.some((entry: unknown) => isRecord(entry) && entry['connected'] === true);
+        }
         return false;
+      } catch (err: unknown) {
+        console.warn(`${uri} failed:`, err);
       }
-      return videoList.some((entry: unknown) => isRecord(entry) && entry['connected'] === true);
-    } catch (err: unknown) {
-      console.warn('videooutput/getStatus failed (treating as idle):', err);
-      return false;
     }
+    return false;
   }
 
   /**
@@ -1089,6 +1130,9 @@ function runService(): void {
     dryRun?: boolean;
     force?: boolean;
     background?: boolean;
+    $activity?: {
+      activityId?: number;
+    };
   }
   /**
    * Checks configured repositories for installed app updates and installs eligible updates
@@ -1101,28 +1145,40 @@ function runService(): void {
       const dryRun = Boolean(payload.dryRun);
       const force = Boolean(payload.force);
       const background = Boolean(payload.background);
+      const activityId =
+        isRecord(payload.$activity) && typeof payload.$activity.activityId === 'number' ? payload.$activity.activityId : null;
 
-      if (autoUpdateRunning) {
-        return { skipped: true, reason: 'already-running' };
+      if (activityId !== null) {
+        await adoptActivity(service, activityId);
       }
 
-      const config = runningAsRoot ? await readAutoUpdateConfig(autoUpdateConfigPath) : createDefaultConfig();
-      if (background && (!runningAsRoot || !config.enabled)) {
-        if (runningAsRoot && !config.enabled) {
-          await cancelAutoUpdateActivity(service);
-        }
-        return { skipped: true, reason: !runningAsRoot ? 'not-root' : 'disabled' };
-      }
-
-      if (!runningAsRoot && !dryRun) {
-        throw new Error('not running as root');
-      }
-
-      autoUpdateRunning = true;
-      const now = Date.now();
-      const state = runningAsRoot ? await readAutoUpdateState(autoUpdateStatePath) : createDefaultState();
+      let shouldRestartActivity = false;
+      let acquiredRunLock = false;
 
       try {
+        const config = runningAsRoot ? await readAutoUpdateConfig(autoUpdateConfigPath) : createDefaultConfig();
+        shouldRestartActivity = runningAsRoot && config.enabled;
+
+        if (autoUpdateRunning) {
+          return { skipped: true, reason: 'already-running' };
+        }
+
+        if (background && (!runningAsRoot || !config.enabled)) {
+          if (runningAsRoot && !config.enabled) {
+            await cancelAutoUpdateActivity(service);
+          }
+          return { skipped: true, reason: !runningAsRoot ? 'not-root' : 'disabled' };
+        }
+
+        if (!runningAsRoot && !dryRun) {
+          throw new Error('not running as root');
+        }
+
+        autoUpdateRunning = true;
+        acquiredRunLock = true;
+        const now = Date.now();
+        const state = runningAsRoot ? await readAutoUpdateState(autoUpdateStatePath) : createDefaultState();
+
         if (!force && !dryRun && (await isVideoOutputActive())) {
           state.lastCheckAt = now;
           state.lastRunStatus = 'deferred:video-active';
@@ -1137,6 +1193,8 @@ function runService(): void {
 
         const allPackages: CatalogPackage[] = [];
         const repoErrors: { repository: string; error: string }[] = [];
+
+        pruneRepoCache(state, config.repositories);
 
         for (let i = 0; i < config.repositories.length; i += 1) {
           const repoUrl = config.repositories[i] as string;
@@ -1199,11 +1257,22 @@ function runService(): void {
 
             // eslint-disable-next-line no-await-in-loop
             const download = await resolvePackageDownload(item.pkg, fetchWrapper);
+
+            // Persist all prior updates/cache/failures before self-update, because
+            // appInstallService SIGKILLs this service process during self-upgrade.
+            if (item.id === homebrewChannelPackageId && runningAsRoot) {
+              state.lastCheckAt = now;
+              state.lastRunStatus = `self-updating:${updated.length}`;
+              // eslint-disable-next-line no-await-in-loop
+              await writeAutoUpdateState(autoUpdateStatePath, state);
+            }
+
             // eslint-disable-next-line no-await-in-loop
             const installRes = await downloadAndInstallPackage({
               ipkUrl: download.ipkUrl,
               ipkHash: download.ipkHash,
               id: item.id,
+              verifyPackageId: true,
               showInstallToast: false,
             });
 
@@ -1251,7 +1320,12 @@ function runService(): void {
           selfUpdating,
         };
       } finally {
-        autoUpdateRunning = false;
+        if (acquiredRunLock) {
+          autoUpdateRunning = false;
+        }
+        if (activityId !== null) {
+          await completeActivity(service, activityId, shouldRestartActivity);
+        }
       }
     }),
   );

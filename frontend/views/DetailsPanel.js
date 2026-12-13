@@ -295,6 +295,7 @@ module.exports = kind({
   appInfo: undefined,
   rootIsActive: false,
   _pinLoaded: false,
+  _lastPinned: false,
 
   transitionFinished: function (evt) {
     // We are launching a web request in post transition to fix a race condition
@@ -455,6 +456,7 @@ module.exports = kind({
     if (appId && msg && msg.config && Array.isArray(msg.config.pinnedApps)) {
       pinned = msg.config.pinnedApps.indexOf(appId) !== -1;
     }
+    this._lastPinned = pinned;
     this.$.skipAutoUpdate.set('checked', pinned);
     this._pinLoaded = true;
   },
@@ -482,9 +484,13 @@ module.exports = kind({
 
   onSetAutoUpdateConfigResponse: function (sender, msg) {
     console.info('setAutoUpdateConfig response:', msg);
+    this._lastPinned = Boolean(this.$.skipAutoUpdate.get('checked'));
   },
 
   onSetAutoUpdateConfigError: function (sender, msg) {
+    this._pinLoaded = false;
+    this.$.skipAutoUpdate.set('checked', this._lastPinned);
+    this._pinLoaded = true;
     this.showError(msg, 'auto-update configuration');
   },
 
