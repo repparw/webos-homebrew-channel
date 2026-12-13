@@ -19,9 +19,28 @@ import serviceInfo from './services.json';
 import { makeError, makeSuccess } from './protocol';
 import ServiceRemote from './webos-service-remote';
 import FakeActivityManager from './fake-activity-manager';
+import {
+  applyConfigPatch,
+  AutoUpdateConfigPatch,
+  CatalogPackage,
+  clearFailure,
+  createDefaultConfig,
+  createDefaultState,
+  fetchCatalogWithCache,
+  planUpdates,
+  readAutoUpdateConfig,
+  readAutoUpdateState,
+  recordFailure,
+  resolvePackageDownload,
+  writeAutoUpdateConfig,
+  writeAutoUpdateState,
+} from './auto-update';
 
 const homebrewChannelPackageId = rootAppInfo.id;
 const autostartActivityName = `${homebrewChannelPackageId}.service.autostart`;
+const autoUpdateActivityName = `${homebrewChannelPackageId}.service.autoUpdate`;
+const autoUpdateConfigPath = '/var/lib/webosbrew/auto-update.json';
+const autoUpdateStatePath = '/var/lib/webosbrew/auto-update-state.json';
 const startDevmode = '/media/cryptofs/apps/usr/palm/services/com.palmdts.devmode.service/start-devmode.sh';
 const homebrewBaseDir = ((): string | null => {
   try {
@@ -365,6 +384,47 @@ async function pauseActivity(service: Service, activityName: string = autostartA
   await asyncCall(service, 'luna://com.palm.activitymanager/pause', { activityName });
 }
 
+/**
+ * Registers a persistent periodic background activity to run /checkUpdates.
+ */
+function registerAutoUpdateActivity(service: Service, interval: string): Promise<Record<string, any>> {
+  const activity = {
+    name: autoUpdateActivityName,
+    description: 'Periodically check and install Homebrew Channel app updates when idle',
+    type: {
+      background: true,
+      persist: true,
+      explicit: true,
+    },
+    schedule: {
+      interval,
+    },
+    requirements: {
+      internet: true,
+    },
+    callback: {
+      method: `luna://${serviceInfo.id}/checkUpdates`,
+      params: {
+        background: true,
+      },
+    },
+  };
+
+  return asyncCall(service, 'luna://com.palm.activitymanager/create', {
+    activity,
+    start: true,
+    replace: true,
+  });
+}
+
+async function cancelAutoUpdateActivity(service: Service): Promise<void> {
+  try {
+    await asyncCall(service, 'luna://com.palm.activitymanager/cancel', { activityName: autoUpdateActivityName });
+  } catch (err: unknown) {
+    console.warn('failed to cancel auto-update activity (may not exist):', err);
+  }
+}
+
 function simpleTryRespond(runner: (message: Message) => Promise<void>) {
   return (message: Message): void => {
     runner(message)
@@ -426,34 +486,41 @@ function runService(): void {
     title: string;
     type: string;
     folderPath: string;
+    version?: string;
   }
   interface AppsList {
     apps: AppInfo[];
   }
-  async function getAppInfo(appId: string): Promise<AppInfo> {
+  async function listInstalledApps(): Promise<AppInfo[]> {
     const appList = await asyncCall<AppsList>(getInstallerService(), 'luna://com.webos.applicationManager/dev/listApps', {});
-    const appInfo = appList.apps.find((app) => app.id === appId);
+    return Array.isArray(appList.apps) ? appList.apps : [];
+  }
+  async function getAppInfo(appId: string): Promise<AppInfo> {
+    const apps = await listInstalledApps();
+    const appInfo = apps.find((app) => app.id === appId);
     if (!appInfo) throw new Error(`Invalid appId, or unsupported application type: ${appId}`);
     return appInfo;
   }
 
-  /**
-   * Installs the requested ipk from a URL.
-   */
-  interface InstallPayload {
+  interface DownloadInstallOptions {
     ipkUrl: string;
     ipkHash: string;
     id?: string;
+    onStatus?: (status: { statusText: string; progress?: number }) => void;
+    showInstallToast?: boolean;
   }
-  service.register(
-    'install',
-    tryRespond(async (message: Message) => {
-      const payload = message.payload as InstallPayload;
-      const targetPath = `/tmp/.hbchannel-incoming-${Date.now()}.ipk`;
+  interface DownloadInstallResult {
+    installedPackageId: string;
+    selfUpdating: boolean;
+  }
+  async function downloadAndInstallPackage(opts: DownloadInstallOptions): Promise<DownloadInstallResult> {
+    const targetPath = `/tmp/.hbchannel-incoming-${Date.now()}-${Math.floor(Math.random() * 10000)}.ipk`;
+    let handedOffToSelfUpdate = false;
 
+    try {
       // Download
-      message.respond({ statusText: 'Downloading…' });
-      const res = await fetchWrapper(payload.ipkUrl);
+      opts.onStatus?.({ statusText: 'Downloading…' });
+      const res = await fetchWrapper(opts.ipkUrl);
       if (!res.ok) {
         throw new Error(res.statusText);
       }
@@ -462,25 +529,27 @@ function runService(): void {
         time: 300 /* ms */,
       });
       progressReporter.on('progress', (p) => {
-        message.respond({ statusText: 'Downloading…', progress: p.percentage });
+        opts.onStatus?.({ statusText: 'Downloading…', progress: p.percentage });
       });
       const targetFile = fs.createWriteStream(targetPath);
       await asyncPipeline(res.body, progressReporter, targetFile);
 
       // Checksum
-      message.respond({ statusText: 'Verifying…' });
+      opts.onStatus?.({ statusText: 'Verifying…' });
       const checksum = await hashFile(targetPath, 'sha256');
-      if (checksum !== payload.ipkHash) {
-        throw new Error(`Invalid file checksum (${payload.ipkHash} expected, got ${checksum}`);
+      if (checksum !== opts.ipkHash) {
+        throw new Error(`Invalid file checksum (${opts.ipkHash} expected, got ${checksum})`);
       }
 
-      let pkginfo: Record<string, string | undefined> = { Package: payload.id };
+      let pkginfo: Record<string, string | undefined> = { Package: opts.id };
 
       try {
         pkginfo = await packageInfo(targetPath);
       } catch (err: unknown) {
         assertNodeError(err);
-        await createToast(`Package info fetch failed: ${err.message}`, service);
+        if (opts.showInstallToast !== false) {
+          await createToast(`Package info fetch failed: ${err.message}`, service);
+        }
       }
 
       // If we are running as root we likely want to retain root
@@ -497,24 +566,61 @@ function runService(): void {
       // re-elevated on reboot on devices with persistent autostart hooks (since
       // we launch elevate-service in startup.sh script)
       if (runningAsRoot && isRecord(pkginfo) && pkginfo['Package'] === homebrewChannelPackageId) {
-        message.respond({ statusText: 'Self-update…' });
+        opts.onStatus?.({ statusText: 'Self-update…' });
         await createToast('Performing self-update...', service);
 
+        handedOffToSelfUpdate = true;
         child_process.fork(__filename, ['self-update', targetPath]);
         setTimeout(() => process.exit(0), 1000);
-        return { statusText: 'Self-update' };
+        return { installedPackageId: homebrewChannelPackageId, selfUpdating: true };
       }
 
       // Install
-      message.respond({ statusText: 'Installing…' });
+      opts.onStatus?.({ statusText: 'Installing…' });
       const installedPackageId = await installPackage(targetPath, getInstallerService());
 
-      try {
-        const appInfo = await getAppInfo(installedPackageId);
-        await createToast(`Application installed: ${appInfo.title}`, service);
-      } catch (err: unknown) {
-        console.warn('appinfo fetch failed:', err);
-        await createToast(`Application installed: ${installedPackageId}`, service);
+      if (opts.showInstallToast !== false) {
+        try {
+          const appInfo = await getAppInfo(installedPackageId);
+          await createToast(`Application installed: ${appInfo.title}`, service);
+        } catch (err: unknown) {
+          console.warn('appinfo fetch failed:', err);
+          await createToast(`Application installed: ${installedPackageId}`, service);
+        }
+      }
+
+      return { installedPackageId, selfUpdating: false };
+    } finally {
+      if (!handedOffToSelfUpdate) {
+        await asyncUnlink(targetPath).catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Installs the requested ipk from a URL.
+   */
+  interface InstallPayload {
+    ipkUrl: string;
+    ipkHash: string;
+    id?: string;
+  }
+  service.register(
+    'install',
+    tryRespond(async (message: Message) => {
+      const payload = message.payload as InstallPayload;
+      const result = await downloadAndInstallPackage({
+        ipkUrl: payload.ipkUrl,
+        ipkHash: payload.ipkHash,
+        ...(payload.id !== undefined ? { id: payload.id } : {}),
+        onStatus: (status) => {
+          message.respond(status);
+        },
+        showInstallToast: true,
+      });
+
+      if (result.selfUpdating) {
+        return { statusText: 'Self-update' };
       }
 
       return { statusText: 'Finished.', finished: true };
@@ -864,6 +970,15 @@ function runService(): void {
         }
       }
 
+      try {
+        const autoUpdateConfig = await readAutoUpdateConfig(autoUpdateConfigPath);
+        if (autoUpdateConfig.enabled) {
+          await registerAutoUpdateActivity(service, autoUpdateConfig.interval);
+        }
+      } catch (e) {
+        console.warn('failed to sync auto-update activity', e);
+      }
+
       return { returnValue: true };
     }),
   );
@@ -898,6 +1013,248 @@ function runService(): void {
       }
     }),
   );
+
+  async function getForegroundAppId(): Promise<string | null> {
+    try {
+      const res = await asyncCall<Record<string, unknown>>(service, 'luna://com.webos.applicationManager/getForegroundAppInfo', {});
+      return typeof res['appId'] === 'string' && res['appId'] ? res['appId'] : null;
+    } catch (err: unknown) {
+      console.warn('getForegroundAppInfo failed:', err);
+      return null;
+    }
+  }
+
+  async function isVideoOutputActive(): Promise<boolean> {
+    try {
+      const res = await asyncCall<Record<string, unknown>>(service, 'luna://com.webos.videooutput/getStatus', {});
+      const videoList = res['video'];
+      if (!Array.isArray(videoList)) {
+        return false;
+      }
+      return videoList.some((entry: unknown) => isRecord(entry) && entry['connected'] === true);
+    } catch (err: unknown) {
+      console.warn('videooutput/getStatus failed (treating as idle):', err);
+      return false;
+    }
+  }
+
+  /**
+   * Returns the current background auto-update configuration and summary state.
+   */
+  service.register(
+    'getAutoUpdateConfig',
+    tryRespond(async () => {
+      const config = runningAsRoot ? await readAutoUpdateConfig(autoUpdateConfigPath) : createDefaultConfig();
+      const state = runningAsRoot ? await readAutoUpdateState(autoUpdateStatePath) : createDefaultState();
+      return {
+        root: runningAsRoot,
+        config,
+        state: {
+          lastCheckAt: state.lastCheckAt,
+          lastRunStatus: state.lastRunStatus,
+          failureCount: Object.keys(state.failures).length,
+        },
+      };
+    }),
+  );
+
+  /**
+   * Updates background auto-update configuration (enabled, interval, repositories, pinnedApps, pinApp, notify)
+   * and synchronizes the persistent ActivityManager schedule.
+   */
+  service.register(
+    'setAutoUpdateConfig',
+    tryRespond(async (message: Message) => {
+      if (!runningAsRoot) {
+        throw new Error('not running as root');
+      }
+      const patch = (isRecord(message.payload) ? message.payload : {}) as AutoUpdateConfigPatch;
+      const current = await readAutoUpdateConfig(autoUpdateConfigPath);
+      const next = applyConfigPatch(current, patch);
+      await writeAutoUpdateConfig(autoUpdateConfigPath, next);
+
+      if (next.enabled) {
+        await registerAutoUpdateActivity(service, next.interval);
+      } else {
+        await cancelAutoUpdateActivity(service);
+      }
+
+      return { config: next };
+    }),
+  );
+
+  let autoUpdateRunning = false;
+
+  interface CheckUpdatesPayload {
+    dryRun?: boolean;
+    force?: boolean;
+    background?: boolean;
+  }
+  /**
+   * Checks configured repositories for installed app updates and installs eligible updates
+   * sequentially when the TV is idle.
+   */
+  service.register(
+    'checkUpdates',
+    tryRespond(async (message: Message) => {
+      const payload = (isRecord(message.payload) ? message.payload : {}) as CheckUpdatesPayload;
+      const dryRun = Boolean(payload.dryRun);
+      const force = Boolean(payload.force);
+      const background = Boolean(payload.background);
+
+      if (autoUpdateRunning) {
+        return { skipped: true, reason: 'already-running' };
+      }
+
+      const config = runningAsRoot ? await readAutoUpdateConfig(autoUpdateConfigPath) : createDefaultConfig();
+      if (background && (!runningAsRoot || !config.enabled)) {
+        if (runningAsRoot && !config.enabled) {
+          await cancelAutoUpdateActivity(service);
+        }
+        return { skipped: true, reason: !runningAsRoot ? 'not-root' : 'disabled' };
+      }
+
+      if (!runningAsRoot && !dryRun) {
+        throw new Error('not running as root');
+      }
+
+      autoUpdateRunning = true;
+      const now = Date.now();
+      const state = runningAsRoot ? await readAutoUpdateState(autoUpdateStatePath) : createDefaultState();
+
+      try {
+        if (!force && !dryRun && (await isVideoOutputActive())) {
+          state.lastCheckAt = now;
+          state.lastRunStatus = 'deferred:video-active';
+          if (runningAsRoot) {
+            await writeAutoUpdateState(autoUpdateStatePath, state);
+          }
+          return { deferred: 'video-active', updated: [] };
+        }
+
+        const foregroundAppId = force ? null : await getForegroundAppId();
+        const installedApps = await listInstalledApps();
+
+        const allPackages: CatalogPackage[] = [];
+        const repoErrors: { repository: string; error: string }[] = [];
+
+        for (let i = 0; i < config.repositories.length; i += 1) {
+          const repoUrl = config.repositories[i] as string;
+          const prevCache = state.repos[repoUrl];
+          try {
+            // eslint-disable-next-line no-await-in-loop
+            const nextCache = await fetchCatalogWithCache(repoUrl, prevCache, fetchWrapper, now);
+            state.repos[repoUrl] = nextCache;
+            allPackages.push(...nextCache.packages);
+          } catch (err: unknown) {
+            assertNodeError(err);
+            console.warn(`auto-update repo fetch failed (${repoUrl}):`, err.message);
+            repoErrors.push({ repository: repoUrl, error: err.message });
+            if (prevCache) {
+              allPackages.push(...prevCache.packages);
+            }
+          }
+        }
+
+        const plan = planUpdates(installedApps, allPackages, config, state, now, foregroundAppId, homebrewChannelPackageId);
+
+        if (dryRun) {
+          state.lastCheckAt = now;
+          state.lastRunStatus = `dry-run:${plan.toInstall.length}`;
+          if (runningAsRoot) {
+            await writeAutoUpdateState(autoUpdateStatePath, state);
+          }
+          return {
+            dryRun: true,
+            planned: plan.toInstall.map((u) => ({
+              id: u.id,
+              title: u.title,
+              from: u.installedVersion,
+              to: u.remoteVersion,
+            })),
+            skippedPinned: plan.skippedPinned,
+            skippedForeground: plan.skippedForeground,
+            skippedBackoff: plan.skippedBackoff,
+            repoErrors,
+          };
+        }
+
+        const updated: { id: string; title: string; from: string; to: string }[] = [];
+        const failed: { id: string; error: string }[] = [];
+        let selfUpdating = false;
+
+        for (let i = 0; i < plan.toInstall.length; i += 1) {
+          const item = plan.toInstall[i] as (typeof plan.toInstall)[number];
+          try {
+            // Re-check foreground right before each install so we don't kill a newly launched app.
+            if (!force) {
+              // eslint-disable-next-line no-await-in-loop
+              const currentFg = await getForegroundAppId();
+              if (currentFg && currentFg === item.id) {
+                plan.skippedForeground.push(item.id);
+                // eslint-disable-next-line no-continue
+                continue;
+              }
+            }
+
+            // eslint-disable-next-line no-await-in-loop
+            const download = await resolvePackageDownload(item.pkg, fetchWrapper);
+            // eslint-disable-next-line no-await-in-loop
+            const installRes = await downloadAndInstallPackage({
+              ipkUrl: download.ipkUrl,
+              ipkHash: download.ipkHash,
+              id: item.id,
+              showInstallToast: false,
+            });
+
+            clearFailure(state, item.id);
+            updated.push({
+              id: item.id,
+              title: item.title,
+              from: item.installedVersion,
+              to: item.remoteVersion,
+            });
+
+            if (installRes.selfUpdating) {
+              selfUpdating = true;
+              break;
+            }
+          } catch (err: unknown) {
+            assertNodeError(err);
+            console.warn(`auto-update failed for ${item.id}:`, err.message);
+            recordFailure(state, item.id, item.remoteVersion, err.message, Date.now());
+            failed.push({ id: item.id, error: err.message });
+          }
+        }
+
+        state.lastCheckAt = now;
+        state.lastRunStatus = failed.length > 0 ? `completed-with-errors:${updated.length}/${failed.length}` : `ok:${updated.length}`;
+        if (runningAsRoot) {
+          await writeAutoUpdateState(autoUpdateStatePath, state);
+        }
+
+        if (config.notify && updated.length > 0 && !selfUpdating) {
+          const titles = updated.map((u) => u.title).join(', ');
+          await createToast(`Auto-updated: ${titles}`, service).catch((err: unknown) => {
+            console.warn('auto-update toast failed:', err);
+          });
+        }
+
+        return {
+          checked: allPackages.length,
+          updated,
+          failed,
+          skippedPinned: plan.skippedPinned,
+          skippedForeground: plan.skippedForeground,
+          skippedBackoff: plan.skippedBackoff,
+          repoErrors,
+          selfUpdating,
+        };
+      } finally {
+        autoUpdateRunning = false;
+      }
+    }),
+  );
 }
 
 if (process.argv[2] === 'self-update') {
@@ -907,8 +1264,8 @@ if (process.argv[2] === 'self-update') {
 
   void (async (): Promise<void> => {
     const service = new ServiceRemote() as Service;
+    const packagePath = process.argv[3];
     try {
-      const packagePath = process.argv[3];
       if (typeof packagePath !== 'string') {
         throw new Error('missing package path');
       }
@@ -918,10 +1275,14 @@ if (process.argv[2] === 'self-update') {
       await createToast('Elevating...', service);
       await elevateService(`${installedPackageId}.service`);
       await createToast('Self-update finished!', service);
+      await asyncUnlink(packagePath).catch(() => undefined);
       process.exit(0);
     } catch (err: unknown) {
       console.error(err);
       assertNodeError(err);
+      if (typeof packagePath === 'string') {
+        await asyncUnlink(packagePath).catch(() => undefined);
+      }
       await createToast(`Self-update failed: ${err.message}`, service);
       process.exit(1);
     }

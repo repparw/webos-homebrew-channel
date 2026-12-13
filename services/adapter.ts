@@ -39,3 +39,4 @@ export const asyncWriteFile: (path: string, contents: string, options?: fs.Write
 );
 export const asyncChmod: (path: string, mode: fs.Mode) => Promise<void> = Bluebird.Promise.promisify(fs.chmod);
 export const asyncMkdir: (path: string, mode?: fs.Mode) => Promise<void> = Bluebird.Promise.promisify(fs.mkdir);
+export const asyncRename: (oldPath: string, newPath: string) => Promise<void> = Bluebird.Promise.promisify(fs.rename);

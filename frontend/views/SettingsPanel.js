@@ -50,6 +50,16 @@ module.exports = kind({
                 {kind: ToggleItem, name: 'blockUpdates', disabled: true, content: 'Block system updates', onchange: 'updateConfiguration'},
                 {
                   kind: TooltipDecorator, components: [
+                    {kind: ToggleItem, name: 'autoUpdate', disabled: true, content: 'Auto-update apps', onchange: 'updateAutoUpdate'},
+                    {
+                      kind: Tooltip, position: 'right bottom', components: [
+                        {content: 'Automatically updates installed Homebrew apps in the background when the TV is idle. Use each app\'s details page to skip auto-updates for specific apps.', uppercase: false, style: 'width: 30rem; white-space: normal'}
+                      ]
+                    },
+                  ], style: 'width: 100%',
+                },
+                {
+                  kind: TooltipDecorator, components: [
                     {kind: ToggleItem, name: 'failsafe', disabled: true, content: 'Failsafe mode', onchange: 'updateConfiguration'},
                     {
                       kind: Tooltip, position: 'right bottom', components: [
@@ -118,6 +128,8 @@ module.exports = kind({
     {kind: Popup, name: 'errorPopup', content: 'An error occured while downloading repository.', allowHtml: true, modal: true, allowBackKey: true},
     {kind: LunaService, name: 'getConfiguration', service: 'luna://org.webosbrew.hbchannel.service', method: 'getConfiguration', onResponse: 'onGetConfiguration', onError: 'onGetConfiguration'},
     {kind: LunaService, name: 'setConfiguration', service: 'luna://org.webosbrew.hbchannel.service', method: 'setConfiguration', onResponse: 'onSetConfiguration', onError: 'onSetConfiguration'},
+    {kind: LunaService, name: 'getAutoUpdateConfig', service: 'luna://org.webosbrew.hbchannel.service', method: 'getAutoUpdateConfig', onResponse: 'onGetAutoUpdateConfig', onError: 'onGetAutoUpdateConfig'},
+    {kind: LunaService, name: 'setAutoUpdateConfig', service: 'luna://org.webosbrew.hbchannel.service', method: 'setAutoUpdateConfig', onResponse: 'onSetAutoUpdateConfig', onError: 'onSetAutoUpdateConfig'},
     {kind: LunaService, name: 'reboot', service: 'luna://org.webosbrew.hbchannel.service', method: 'reboot'},
     {
       name: 'repoAddDialog',
@@ -144,6 +156,8 @@ module.exports = kind({
   telnetEnabled: false,
   sshdEnabled: false,
   blockUpdates: false,
+  autoUpdateEnabled: false,
+  _autoUpdateLoaded: false,
   failsafe: false,
   rebootRequired: false,
 
@@ -152,11 +166,13 @@ module.exports = kind({
     {from: "rootIsActive", to: '$.telnet.disabled', transform: not},
     {from: "rootIsActive", to: '$.sshd.disabled', transform: not},
     {from: "rootIsActive", to: '$.blockUpdates.disabled', transform: not},
+    {from: "rootIsActive", to: '$.autoUpdate.disabled', transform: not},
     {from: "rootIsActive", to: '$.failsafe.disabled', transform: not},
     {from: "rootIsActive", to: '$.reboot.disabled', transform: not},
     {from: "telnetEnabled", to: '$.telnet.checked', oneWay: false},
     {from: "sshdEnabled", to: '$.sshd.checked', oneWay: false},
     {from: "blockUpdates", to: '$.blockUpdates.checked', oneWay: false},
+    {from: "autoUpdateEnabled", to: '$.autoUpdate.checked', oneWay: false},
     {from: "failsafe", to: "$.failsafe.checked", oneWay: false},
     {from: "extraRepositories", to: "$.extraRepositories.collection"},
   ],
@@ -164,6 +180,7 @@ module.exports = kind({
   create: function () {
     this.inherited(arguments);
     this.$.getConfiguration.send({});
+    this.$.getAutoUpdateConfig.send({});
 
     var repositoriesConfig = ConfigUtils.getConfig();
 
@@ -215,6 +232,12 @@ module.exports = kind({
       disableDefault: !this.$.enableDefault.get('checked'),
       enableNonfree: this.$.enableNonfree.get('checked'),
     });
+
+    if (this.rootIsActive) {
+      this.$.setAutoUpdateConfig.send({
+        repositories: ConfigUtils.getRepositories(),
+      });
+    }
   },
   onGetConfiguration: function (sender, response) {
     console.info(sender, response);
@@ -234,6 +257,28 @@ module.exports = kind({
       this.$.errorPopup.set('content', 'An error occurred during configuration change: ' + response.errorText);
       this.$.errorPopup.show();
     }
+  },
+  onGetAutoUpdateConfig: function (sender, response) {
+    this._autoUpdateLoaded = false;
+    if (response && response.config && typeof response.config.enabled === 'boolean') {
+      this.set('autoUpdateEnabled', response.config.enabled);
+    }
+    this._autoUpdateLoaded = true;
+  },
+  onSetAutoUpdateConfig: function (sender, response) {
+    if (response && response.errorText) {
+      this.$.errorPopup.set('content', 'An error occurred during auto-update configuration change: ' + response.errorText);
+      this.$.errorPopup.show();
+    }
+  },
+  updateAutoUpdate: function () {
+    if (!this._autoUpdateLoaded || !this.rootIsActive) {
+      return;
+    }
+    this.$.setAutoUpdateConfig.send({
+      enabled: this.autoUpdateEnabled,
+      repositories: ConfigUtils.getRepositories(),
+    });
   },
   updateConfiguration: function () {
     this.set('rebootRequired', true);
@@ -263,4 +308,3 @@ module.exports = kind({
     }
   },
 });
-
