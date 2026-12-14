@@ -11,6 +11,7 @@ var
   Model = require('enyo/Model'),
   States = require('enyo/States'),
   Button = require('moonstone/Button'),
+  ToggleItem = require('moonstone/ToggleItem'),
   ProgressButton = require('moonstone/ProgressButton'),
   Marquee = require('moonstone/Marquee'),
   MarqueeText = Marquee.Text,
@@ -134,6 +135,15 @@ module.exports = kind({
               },
             ],
           },
+          {
+            components: [
+              {
+                name: 'skipAutoUpdate', kind: ToggleItem, content: 'Skip auto-update',
+                disabled: true,
+                onchange: 'toggleSkipAutoUpdate',
+              },
+            ],
+          },
         ]},
 
         {kind: FittableRows, fit: true, components: [
@@ -197,6 +207,22 @@ module.exports = kind({
       method: 'launch',
       onResponse: 'onLaunchResponse',
       onError: 'onLaunchError',
+    },
+    {
+      kind: LunaService,
+      name: 'getAutoUpdateConfigCall',
+      service: 'luna://org.webosbrew.hbchannel.service',
+      method: 'getAutoUpdateConfig',
+      onResponse: 'onAutoUpdateConfigResponse',
+      onError: 'onAutoUpdateConfigError',
+    },
+    {
+      kind: LunaService,
+      name: 'setAutoUpdateConfigCall',
+      service: 'luna://org.webosbrew.hbchannel.service',
+      method: 'setAutoUpdateConfig',
+      onResponse: 'onSetAutoUpdateConfigResponse',
+      onError: 'onSetAutoUpdateConfigError',
     },
   ],
   bindings: [
@@ -262,9 +288,14 @@ module.exports = kind({
         return !value || this.model.get('id') == 'org.webosbrew.hbchannel';
       },
     },
+    {from: 'appInfo', to: '$.skipAutoUpdate.disabled', transform: 'skipAutoUpdateDisabled'},
+    {from: 'rootIsActive', to: '$.skipAutoUpdate.disabled', transform: 'skipAutoUpdateDisabled'},
   ],
 
   appInfo: undefined,
+  rootIsActive: false,
+  _pinLoaded: false,
+  _lastPinned: false,
 
   transitionFinished: function (evt) {
     // We are launching a web request in post transition to fix a race condition
@@ -288,6 +319,10 @@ module.exports = kind({
     var disabled = this.appInfo === undefined || !this.packageInfo.isReady() || this.packageInfo.isError() || (this.appInfo !== null && this.appInfo.version === this.packageInfo.get('version'))
     console.info('installDisabled:', this.appInfo ? this.appInfo.version : undefined, this.packageInfo ? this.packageInfo.get('version') : undefined, disabled);
     return disabled;
+  },
+
+  skipAutoUpdateDisabled: function () {
+    return !this.appInfo || !this.rootIsActive;
   },
 
   refresh: function () {
@@ -327,6 +362,7 @@ module.exports = kind({
     }
 
     this.$.appInfoCall.send({id: this.model.get("id")});
+    this.$.getAutoUpdateConfigCall.send({});
     console.info('appinfo sent:', this.appInfoRequest);
   },
   openProjectPage: function () {
@@ -410,6 +446,52 @@ module.exports = kind({
 
   onLaunchError: function (sender, msg) {
     console.warn('launch error:', msg);
+  },
+
+  onAutoUpdateConfigResponse: function (sender, msg) {
+    this._pinLoaded = false;
+    this.set('rootIsActive', Boolean(msg && msg.root));
+    var pinned = false;
+    var appId = this.model && this.model.get('id');
+    if (appId && msg && msg.config && Array.isArray(msg.config.pinnedApps)) {
+      pinned = msg.config.pinnedApps.indexOf(appId) !== -1;
+    }
+    this._lastPinned = pinned;
+    this.$.skipAutoUpdate.set('checked', pinned);
+    this._pinLoaded = true;
+  },
+
+  onAutoUpdateConfigError: function (sender, msg) {
+    console.warn('getAutoUpdateConfig failed:', msg);
+    this.set('rootIsActive', false);
+  },
+
+  toggleSkipAutoUpdate: function () {
+    if (!this._pinLoaded || !this.rootIsActive || !this.appInfo) {
+      return;
+    }
+    var appId = this.model && this.model.get('id');
+    if (!appId) {
+      return;
+    }
+    this.$.setAutoUpdateConfigCall.send({
+      pinApp: {
+        id: appId,
+        pinned: Boolean(this.$.skipAutoUpdate.get('checked')),
+      },
+    });
+  },
+
+  onSetAutoUpdateConfigResponse: function (sender, msg) {
+    console.info('setAutoUpdateConfig response:', msg);
+    this._lastPinned = Boolean(this.$.skipAutoUpdate.get('checked'));
+  },
+
+  onSetAutoUpdateConfigError: function (sender, msg) {
+    this._pinLoaded = false;
+    this.$.skipAutoUpdate.set('checked', this._lastPinned);
+    this._pinLoaded = true;
+    this.showError(msg, 'auto-update configuration');
   },
 
   onKeyUp: function (sender, evt) {
