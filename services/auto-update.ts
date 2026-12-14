@@ -110,10 +110,6 @@ export function createDefaultState(): AutoUpdateState {
   };
 }
 
-function createEmptyDict<T>(): Record<string, T> {
-  return Object.create(null) as Record<string, T>;
-}
-
 export function isHttpUrl(value: string): boolean {
   const parsed = url.parse(value);
   return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.host);
@@ -124,19 +120,7 @@ function isAllowedInterval(value: string): value is AutoUpdateInterval {
 }
 
 function dedupeStrings(items: readonly string[]): string[] {
-  const seen = createEmptyDict<boolean>();
-  const result: string[] = [];
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i];
-    if (typeof item === 'string') {
-      const trimmed = item.trim();
-      if (trimmed && !seen[trimmed]) {
-        seen[trimmed] = true;
-        result.push(trimmed);
-      }
-    }
-  }
-  return result;
+  return Array.from(new Set(items.map((item) => item.trim()).filter(Boolean)));
 }
 
 export function sanitizeConfig(raw: unknown, base: AutoUpdateConfig = createDefaultConfig()): AutoUpdateConfig {
@@ -154,26 +138,15 @@ export function sanitizeConfig(raw: unknown, base: AutoUpdateConfig = createDefa
 
   const obj = raw as Record<string, unknown>;
 
-  if (typeof obj['enabled'] === 'boolean') {
-    next.enabled = obj['enabled'];
-  }
-
-  if (typeof obj['interval'] === 'string' && isAllowedInterval(obj['interval'])) {
-    next.interval = obj['interval'];
-  }
-
+  if (typeof obj['enabled'] === 'boolean') next.enabled = obj['enabled'];
+  if (typeof obj['interval'] === 'string' && isAllowedInterval(obj['interval'])) next.interval = obj['interval'];
   if (Array.isArray(obj['repositories'])) {
-    const validRepos = dedupeStrings(obj['repositories'].filter((r): r is string => typeof r === 'string' && isHttpUrl(r)));
-    next.repositories = validRepos;
+    next.repositories = dedupeStrings(obj['repositories'].filter((r): r is string => typeof r === 'string' && isHttpUrl(r)));
   }
-
   if (Array.isArray(obj['pinnedApps'])) {
     next.pinnedApps = dedupeStrings(obj['pinnedApps'].filter((id): id is string => typeof id === 'string')).sort();
   }
-
-  if (typeof obj['notify'] === 'boolean') {
-    next.notify = obj['notify'];
-  }
+  if (typeof obj['notify'] === 'boolean') next.notify = obj['notify'];
 
   return next;
 }
@@ -183,11 +156,13 @@ export function applyConfigPatch(current: AutoUpdateConfig, patch: AutoUpdateCon
 
   if (patch.pinApp && typeof patch.pinApp.id === 'string' && patch.pinApp.id.trim()) {
     const targetId = patch.pinApp.id.trim();
-    const filtered = next.pinnedApps.filter((id) => id !== targetId);
+    const pinned = new Set(next.pinnedApps);
     if (patch.pinApp.pinned) {
-      filtered.push(targetId);
+      pinned.add(targetId);
+    } else {
+      pinned.delete(targetId);
     }
-    next.pinnedApps = filtered.sort();
+    next.pinnedApps = Array.from(pinned).sort();
   }
 
   return next;
@@ -195,16 +170,11 @@ export function applyConfigPatch(current: AutoUpdateConfig, patch: AutoUpdateCon
 
 export function computeBackoffMs(failureCount: number): number {
   const count = Math.max(1, Math.floor(failureCount));
-  const multiplier = Math.pow(2, Math.min(count - 1, 10));
-  return Math.min(BASE_BACKOFF_MS * multiplier, MAX_BACKOFF_MS);
+  return Math.min(BASE_BACKOFF_MS * Math.pow(2, Math.min(count - 1, 10)), MAX_BACKOFF_MS);
 }
 
 export function isInBackoff(entry: FailureEntry | undefined, remoteVersion: string, now: number): boolean {
-  if (!entry) {
-    return false;
-  }
-  // Reset backoff automatically when a newer/different remote version is published.
-  if (entry.remoteVersion !== remoteVersion) {
+  if (!entry || entry.remoteVersion !== remoteVersion) {
     return false;
   }
   return now < entry.nextRetryAt;
@@ -231,38 +201,14 @@ export function recordFailure(
 }
 
 export function clearFailure(state: AutoUpdateState, appId: string): void {
-  const nextFailures: Record<string, FailureEntry> = {};
-  const keys = Object.keys(state.failures);
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i] as string;
-    const entry = state.failures[key];
-    if (key !== appId && entry) {
-      nextFailures[key] = entry;
-    }
-  }
   // eslint-disable-next-line no-param-reassign
-  state.failures = nextFailures;
+  state.failures = Object.fromEntries(Object.entries(state.failures).filter(([key]) => key !== appId));
 }
 
 export function pruneRepoCache(state: AutoUpdateState, configuredRepos: readonly string[]): void {
-  const allowed = createEmptyDict<boolean>();
-  for (let i = 0; i < configuredRepos.length; i += 1) {
-    const repo = configuredRepos[i];
-    if (repo) {
-      allowed[repo] = true;
-    }
-  }
-  const nextRepos: Record<string, RepoCacheEntry> = {};
-  const keys = Object.keys(state.repos);
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i] as string;
-    const entry = state.repos[key];
-    if (allowed[key] && entry) {
-      nextRepos[key] = entry;
-    }
-  }
+  const allowed = new Set(configuredRepos);
   // eslint-disable-next-line no-param-reassign
-  state.repos = nextRepos;
+  state.repos = Object.fromEntries(Object.entries(state.repos).filter(([key]) => allowed.has(key)));
 }
 
 export function resolvePackageUrl(relOrAbsUrl: string, baseUrl: string): string {
@@ -286,64 +232,52 @@ export function planUpdates(
   foregroundAppId: string | null,
   selfPackageId: string,
 ): UpdatePlan {
-  const installedById = createEmptyDict<InstalledAppInfo>();
-  for (let i = 0; i < installedApps.length; i += 1) {
-    const app = installedApps[i];
-    if (app && app.id) {
-      installedById[app.id] = app;
-    }
-  }
+  const installedById = new Map<string, InstalledAppInfo>();
+  installedApps.forEach((app) => {
+    if (app.id) installedById.set(app.id, app);
+  });
 
-  const pinnedSet = createEmptyDict<boolean>();
-  for (let i = 0; i < config.pinnedApps.length; i += 1) {
-    const pinnedId = config.pinnedApps[i];
-    if (pinnedId) {
-      pinnedSet[pinnedId] = true;
-    }
-  }
+  const pinnedSet = new Set(config.pinnedApps);
+  const failuresById = new Map(Object.entries(state.failures));
 
   // Deduplicate catalog packages by ID, choosing the highest SemVer version across repos.
-  const bestById = createEmptyDict<{ pkg: CatalogPackage; version: string }>();
-  for (let i = 0; i < catalogPackages.length; i += 1) {
-    const pkg = catalogPackages[i];
-    const remoteVer = pkg?.manifest?.version;
-    if (pkg && pkg.id && typeof remoteVer === 'string' && remoteVer.trim()) {
-      const existing = bestById[pkg.id];
+  const bestById = new Map<string, { pkg: CatalogPackage; version: string }>();
+  catalogPackages.forEach((pkg) => {
+    const remoteVer = pkg.manifest?.version;
+    if (pkg.id && typeof remoteVer === 'string' && remoteVer.trim()) {
+      const existing = bestById.get(pkg.id);
       if (!existing || compareSemver(remoteVer, existing.version) > 0) {
-        bestById[pkg.id] = { pkg, version: remoteVer };
+        bestById.set(pkg.id, { pkg, version: remoteVer });
       }
     }
-  }
+  });
 
   const toInstall: UpdateCandidate[] = [];
   const skippedPinned: string[] = [];
   const skippedForeground: string[] = [];
   const skippedBackoff: string[] = [];
 
-  const candidateIds = Object.keys(bestById);
-  for (let i = 0; i < candidateIds.length; i += 1) {
-    const id = candidateIds[i] as string;
-    const local = installedById[id];
-    const best = bestById[id];
-    const failureEntry = Object.prototype.hasOwnProperty.call(state.failures, id) ? state.failures[id] : undefined;
-    if (local && best && typeof local.version === 'string' && isVersionNewer(local.version, best.version)) {
-      if (pinnedSet[id]) {
-        skippedPinned.push(id);
-      } else if (foregroundAppId && foregroundAppId === id) {
-        skippedForeground.push(id);
-      } else if (isInBackoff(failureEntry, best.version, now)) {
-        skippedBackoff.push(id);
-      } else {
-        toInstall.push({
-          id,
-          title: best.pkg.title || local.title || id,
-          installedVersion: local.version,
-          remoteVersion: best.version,
-          pkg: best.pkg,
-        });
-      }
+  bestById.forEach((best, id) => {
+    const local = installedById.get(id);
+    if (!local || typeof local.version !== 'string' || !isVersionNewer(local.version, best.version)) {
+      return;
     }
-  }
+    if (pinnedSet.has(id)) {
+      skippedPinned.push(id);
+    } else if (foregroundAppId === id) {
+      skippedForeground.push(id);
+    } else if (isInBackoff(failuresById.get(id), best.version, now)) {
+      skippedBackoff.push(id);
+    } else {
+      toInstall.push({
+        id,
+        title: best.pkg.title || local.title || id,
+        installedVersion: local.version,
+        remoteVersion: best.version,
+        pkg: best.pkg,
+      });
+    }
+  });
 
   // Always schedule Homebrew Channel self-update last so its service restart
   // does not interrupt remaining updates.
@@ -362,16 +296,14 @@ export function planUpdates(
 }
 
 async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
-  const dir = path.dirname(filePath);
   try {
-    await asyncMkdir(dir, 0o755);
+    await asyncMkdir(path.dirname(filePath), 0o755);
   } catch {
     // Directory already exists or non-fatal; writeFile will surface real errors.
   }
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  const serialized = `${JSON.stringify(data, null, 2)}\n`;
   try {
-    await asyncWriteFile(tmpPath, serialized, { mode: 0o644 });
+    await asyncWriteFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o644 });
     await asyncRename(tmpPath, filePath);
   } catch (err) {
     await asyncUnlink(tmpPath).catch(() => undefined);
@@ -425,32 +357,20 @@ export async function writeAutoUpdateState(filePath: string, state: AutoUpdateSt
 export type Fetcher = (requestUrl: string, init?: fetch.RequestInit) => Promise<fetch.Response>;
 
 function normalizeCatalogPackages(rawPackages: unknown, repoUrl: string): CatalogPackage[] {
-  if (!Array.isArray(rawPackages)) {
-    return [];
-  }
+  if (!Array.isArray(rawPackages)) return [];
   const result: CatalogPackage[] = [];
-  for (let i = 0; i < rawPackages.length; i += 1) {
-    const item: unknown = rawPackages[i];
-    if (item && typeof item === 'object' && !Array.isArray(item)) {
-      const rec = item as Record<string, unknown>;
-      if (typeof rec['id'] === 'string' && rec['id'].trim()) {
-        const entry: CatalogPackage = {
-          id: rec['id'].trim(),
-          repository: repoUrl,
-        };
-        if (typeof rec['title'] === 'string') {
-          entry.title = rec['title'];
-        }
-        if (typeof rec['manifestUrl'] === 'string') {
-          entry.manifestUrl = rec['manifestUrl'];
-        }
-        if (rec['manifest'] && typeof rec['manifest'] === 'object' && !Array.isArray(rec['manifest'])) {
-          entry.manifest = rec['manifest'] as CatalogManifest;
-        }
-        result.push(entry);
-      }
+  rawPackages.forEach((item: unknown) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec['id'] !== 'string' || !rec['id'].trim()) return;
+    const entry: CatalogPackage = { id: rec['id'].trim(), repository: repoUrl };
+    if (typeof rec['title'] === 'string') entry.title = rec['title'];
+    if (typeof rec['manifestUrl'] === 'string') entry.manifestUrl = rec['manifestUrl'];
+    if (rec['manifest'] && typeof rec['manifest'] === 'object' && !Array.isArray(rec['manifest'])) {
+      entry.manifest = rec['manifest'] as CatalogManifest;
     }
-  }
+    result.push(entry);
+  });
   return result;
 }
 
@@ -464,19 +384,12 @@ export async function fetchCatalogWithCache(
   now: number,
 ): Promise<RepoCacheEntry> {
   const headers: Record<string, string> = {};
-  if (prevCache?.etag) {
-    headers['If-None-Match'] = prevCache.etag;
-  }
-  if (prevCache?.lastModified) {
-    headers['If-Modified-Since'] = prevCache.lastModified;
-  }
+  if (prevCache?.etag) headers['If-None-Match'] = prevCache.etag;
+  if (prevCache?.lastModified) headers['If-Modified-Since'] = prevCache.lastModified;
 
   const res = await fetcher(repoUrl, { headers, timeout: CATALOG_FETCH_TIMEOUT_MS });
   if (res.status === 304 && prevCache) {
-    return {
-      ...prevCache,
-      fetchedAt: now,
-    };
+    return { ...prevCache, fetchedAt: now };
   }
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} fetching ${repoUrl}`);
@@ -488,18 +401,11 @@ export async function fetchCatalogWithCache(
       ? normalizeCatalogPackages((data as Record<string, unknown>)['packages'], repoUrl)
       : [];
 
-  const entry: RepoCacheEntry = {
-    packages,
-    fetchedAt: now,
-  };
+  const entry: RepoCacheEntry = { packages, fetchedAt: now };
   const etag = res.headers.get('etag');
-  if (etag) {
-    entry.etag = etag;
-  }
+  if (etag) entry.etag = etag;
   const lastModified = res.headers.get('last-modified');
-  if (lastModified) {
-    entry.lastModified = lastModified;
-  }
+  if (lastModified) entry.lastModified = lastModified;
   return entry;
 }
 
@@ -513,45 +419,34 @@ export interface ResolvedDownload {
  * Handles both inline manifests and relative manifestUrl references cleanly.
  */
 export async function resolvePackageDownload(pkg: CatalogPackage, fetcher: Fetcher): Promise<ResolvedDownload> {
-  const inlineManifest = pkg.manifest;
   const resolvedManifestUrl = pkg.manifestUrl ? resolvePackageUrl(pkg.manifestUrl, pkg.repository) : pkg.repository;
-
   if (!isHttpUrl(resolvedManifestUrl)) {
     throw new Error(`Invalid manifest URL for ${pkg.id}: ${resolvedManifestUrl}`);
   }
 
-  if (inlineManifest?.ipkUrl && inlineManifest.ipkHash?.sha256) {
-    const resolvedIpkUrl = resolvePackageUrl(inlineManifest.ipkUrl, resolvedManifestUrl);
-    if (!isHttpUrl(resolvedIpkUrl)) {
-      throw new Error(`Invalid IPK URL for ${pkg.id}: ${resolvedIpkUrl}`);
+  let manifest = pkg.manifest;
+  if (!manifest?.ipkUrl || !manifest.ipkHash?.sha256) {
+    if (!pkg.manifestUrl) {
+      throw new Error(`Package ${pkg.id} has neither inline ipkUrl/sha256 nor manifestUrl`);
     }
-    return {
-      ipkUrl: resolvedIpkUrl,
-      ipkHash: inlineManifest.ipkHash.sha256.trim().toLowerCase(),
-    };
+    const res = await fetcher(resolvedManifestUrl, { timeout: CATALOG_FETCH_TIMEOUT_MS });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching manifest ${resolvedManifestUrl}`);
+    }
+    manifest = (await res.json()) as CatalogManifest | undefined;
   }
 
-  if (!pkg.manifestUrl) {
-    throw new Error(`Package ${pkg.id} has neither inline ipkUrl/sha256 nor manifestUrl`);
-  }
-
-  const res = await fetcher(resolvedManifestUrl, { timeout: CATALOG_FETCH_TIMEOUT_MS });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} fetching manifest ${resolvedManifestUrl}`);
-  }
-
-  const data = (await res.json()) as CatalogManifest | null;
-  if (!data?.ipkUrl || !data.ipkHash?.sha256) {
+  if (!manifest?.ipkUrl || !manifest.ipkHash?.sha256) {
     throw new Error(`Manifest ${resolvedManifestUrl} is missing ipkUrl or ipkHash.sha256`);
   }
 
-  const resolvedIpkUrl = resolvePackageUrl(data.ipkUrl, resolvedManifestUrl);
+  const resolvedIpkUrl = resolvePackageUrl(manifest.ipkUrl, resolvedManifestUrl);
   if (!isHttpUrl(resolvedIpkUrl)) {
     throw new Error(`Invalid IPK URL for ${pkg.id}: ${resolvedIpkUrl}`);
   }
 
   return {
     ipkUrl: resolvedIpkUrl,
-    ipkHash: data.ipkHash.sha256.trim().toLowerCase(),
+    ipkHash: manifest.ipkHash.sha256.trim().toLowerCase(),
   };
 }

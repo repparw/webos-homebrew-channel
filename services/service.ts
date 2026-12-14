@@ -942,6 +942,17 @@ function runService(): void {
     tryRespond((_message: Message) => registerActivity(service)),
   );
 
+  async function syncAutoUpdateActivity(): Promise<void> {
+    try {
+      const autoUpdateConfig = await readAutoUpdateConfig(autoUpdateConfigPath);
+      if (autoUpdateConfig.enabled) {
+        await registerAutoUpdateActivity(service, autoUpdateConfig.interval);
+      }
+    } catch (e) {
+      console.warn('failed to sync auto-update activity', e);
+    }
+  }
+
   service.register(
     'autostart',
     tryRespond(async (message: Message) => {
@@ -963,14 +974,7 @@ function runService(): void {
       }
       if (await exists('/tmp/webosbrew_startup')) {
         if (!calledByActivityManager) {
-          try {
-            const autoUpdateConfig = await readAutoUpdateConfig(autoUpdateConfigPath);
-            if (autoUpdateConfig.enabled) {
-              await registerAutoUpdateActivity(service, autoUpdateConfig.interval);
-            }
-          } catch (e) {
-            console.warn('failed to sync auto-update activity', e);
-          }
+          await syncAutoUpdateActivity();
         }
         return { message: 'Startup script already executed.', returnValue: true };
       }
@@ -1006,15 +1010,7 @@ function runService(): void {
         }
       }
 
-      try {
-        const autoUpdateConfig = await readAutoUpdateConfig(autoUpdateConfigPath);
-        if (autoUpdateConfig.enabled) {
-          await registerAutoUpdateActivity(service, autoUpdateConfig.interval);
-        }
-      } catch (e) {
-        console.warn('failed to sync auto-update activity', e);
-      }
-
+      await syncAutoUpdateActivity();
       return { returnValue: true };
     }),
   );
@@ -1114,10 +1110,12 @@ function runService(): void {
       const next = applyConfigPatch(current, patch);
       await writeAutoUpdateConfig(autoUpdateConfigPath, next);
 
-      if (next.enabled) {
-        await registerAutoUpdateActivity(service, next.interval);
-      } else {
-        await cancelAutoUpdateActivity(service);
+      if (next.enabled !== current.enabled || next.interval !== current.interval) {
+        if (next.enabled) {
+          await registerAutoUpdateActivity(service, next.interval);
+        } else {
+          await cancelAutoUpdateActivity(service);
+        }
       }
 
       return { config: next };
@@ -1217,11 +1215,6 @@ function runService(): void {
         const plan = planUpdates(installedApps, allPackages, config, state, now, foregroundAppId, homebrewChannelPackageId);
 
         if (dryRun) {
-          state.lastCheckAt = now;
-          state.lastRunStatus = `dry-run:${plan.toInstall.length}`;
-          if (runningAsRoot) {
-            await writeAutoUpdateState(autoUpdateStatePath, state);
-          }
           return {
             dryRun: true,
             planned: plan.toInstall.map((u) => ({

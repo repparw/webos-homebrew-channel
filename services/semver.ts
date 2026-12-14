@@ -5,6 +5,7 @@ export interface ParsedSemver {
   prerelease: (number | string)[];
 }
 
+const SEMVER_RE = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/;
 const NUMERIC_RE = /^\d+$/;
 
 /**
@@ -12,54 +13,24 @@ const NUMERIC_RE = /^\d+$/;
  * Build metadata (+...) is stripped and ignored for precedence per SemVer 2.0.0.
  */
 export function parseSemver(raw: string): ParsedSemver | null {
-  if (typeof raw !== 'string') {
-    return null;
-  }
+  if (typeof raw !== 'string') return null;
 
-  const trimmed = raw.trim().replace(/^v/i, '');
-  if (!trimmed) {
-    return null;
-  }
-
-  // Strip build metadata (+...)
-  const withoutBuild = trimmed.split('+', 1)[0] ?? '';
-  const dashIdx = withoutBuild.indexOf('-');
-  const corePart = dashIdx === -1 ? withoutBuild : withoutBuild.slice(0, dashIdx);
-  const prereleasePart = dashIdx === -1 ? '' : withoutBuild.slice(dashIdx + 1);
-
-  const coreSegments = corePart.split('.');
-  if (coreSegments.length < 1 || coreSegments.length > 3) {
-    return null;
-  }
-
-  const nums: number[] = [];
-  for (let i = 0; i < coreSegments.length; i += 1) {
-    const seg = coreSegments[i] ?? '';
-    if (!NUMERIC_RE.test(seg)) {
-      return null;
-    }
-    nums.push(parseInt(seg, 10));
-  }
+  const match = SEMVER_RE.exec(raw.trim());
+  if (!match) return null;
 
   const prerelease: (number | string)[] = [];
-  if (dashIdx !== -1) {
-    if (!prereleasePart) {
-      return null;
-    }
-    const ids = prereleasePart.split('.');
-    for (let i = 0; i < ids.length; i += 1) {
-      const id = ids[i] ?? '';
-      if (!id) {
-        return null;
-      }
+  if (match[4] !== undefined) {
+    const ids = match[4].split('.');
+    if (ids.some((id) => !id)) return null;
+    ids.forEach((id) => {
       prerelease.push(NUMERIC_RE.test(id) ? parseInt(id, 10) : id);
-    }
+    });
   }
 
   return {
-    major: nums[0] ?? 0,
-    minor: nums[1] ?? 0,
-    patch: nums[2] ?? 0,
+    major: parseInt(match[1] ?? '0', 10),
+    minor: parseInt(match[2] ?? '0', 10),
+    patch: parseInt(match[3] ?? '0', 10),
     prerelease,
   };
 }
@@ -71,9 +42,7 @@ export function parseSemver(raw: string): ParsedSemver | null {
 export function compareSemver(a: string, b: string): number {
   const pa = parseSemver(a);
   const pb = parseSemver(b);
-  if (!pa || !pb) {
-    return 0;
-  }
+  if (!pa || !pb) return 0;
 
   if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1;
   if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
@@ -81,8 +50,6 @@ export function compareSemver(a: string, b: string): number {
 
   const aPre = pa.prerelease;
   const bPre = pb.prerelease;
-
-  // Release version has higher precedence than prerelease
   if (aPre.length === 0 && bPre.length === 0) return 0;
   if (aPre.length === 0) return 1;
   if (bPre.length === 0) return -1;
@@ -93,15 +60,11 @@ export function compareSemver(a: string, b: string): number {
     const bi = bPre[i];
     if (ai === undefined) return -1;
     if (bi === undefined) return 1;
-    if (ai === bi) {
-      // continue
-    } else {
+    if (ai !== bi) {
       const aNum = typeof ai === 'number';
       const bNum = typeof bi === 'number';
       if (aNum && bNum) return ai > bi ? 1 : -1;
-      // Numeric identifiers always have lower precedence than non-numeric
-      if (aNum && !bNum) return -1;
-      if (!aNum && bNum) return 1;
+      if (aNum !== bNum) return aNum ? -1 : 1;
       return String(ai) > String(bi) ? 1 : -1;
     }
   }
